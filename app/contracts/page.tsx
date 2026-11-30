@@ -196,12 +196,11 @@ export default function Contracts() {
   };
 
   const getNextSeqNo = (date: Date) => {
-    const year = date.getFullYear();
+    const year = Number(new Intl.DateTimeFormat('en', { timeZone: 'Asia/Jakarta', year: 'numeric' }).format(date));
     const existingInYear = contracts.filter((c) => {
-      const cDate = new Date(c.proposalDate);
-      return cDate.getFullYear() === year;
+      return Number(c.proposalNumber.split('/').at(-1)) === year;
     });
-    return existingInYear.length + 1;
+    return Math.max(0, ...existingInYear.map((c) => Number(/^P\.(\d+)/.exec(c.proposalNumber)?.[1] ?? c.seqNo))) + 1;
   };
 
   const getPreviewEngagementNo = (clientId: string, serviceCode: ServiceCode) => {
@@ -272,13 +271,11 @@ export default function Contracts() {
         });
       } else {
         // Create new contract
-        const seqNo = getNextSeqNo(formData.proposalDate);
 
         const created = await createContract({
           proposalDate: formData.proposalDate,
           clientId: formData.clientId,
           serviceCode: formData.serviceCode,
-          seqNo,
           contractTitle: formData.contractTitle,
           contractValue,
           paymentStatus: 'UNPAID',
@@ -845,6 +842,7 @@ export default function Contracts() {
               </div>
               <div className="space-y-1">
                 <Label>Preview Nomor Kontrak</Label>
+                {!editingContract && <p className="text-xs text-muted-foreground">Perkiraan saja. Nomor final dialokasikan saat disimpan agar tidak bentrok.</p>}
                 <p className="text-sm text-muted-foreground">
                   {previewProposalNumber || 'Pilih client untuk melihat preview'}
                 </p>

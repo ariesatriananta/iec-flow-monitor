@@ -267,6 +267,13 @@
       "when": 1794449790877,
       "tag": "0037_dusty_zarda",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1796059300030,
+      "tag": "0038_glossy_red_shift",
+      "breakpoints": true
     }
   ]
 }

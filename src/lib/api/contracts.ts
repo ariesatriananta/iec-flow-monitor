@@ -20,7 +20,7 @@ export async function createContract(payload: {
   clientId: string;
   proposalDate: Date;
   serviceCode: string;
-  seqNo: number;
+  seqNo?: number;
   contractTitle?: string;
   contractValue: number;
   paymentStatus: string;

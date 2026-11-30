@@ -7,6 +7,7 @@ import { clients, contracts, settings } from "@/lib/db/schema";
 import { generateProposalNumber } from "@/lib/numbering";
 import { requireAdmin } from "@/lib/auth/server";
 import { recordAuditLog } from "@/lib/audit-log";
+import { allocateProposalSequence } from "@/lib/proposal-numbering";
 
 export async function GET() {
   const auth = await requireAdmin();
@@ -36,7 +37,6 @@ export async function POST(request: Request) {
     !body?.clientId ||
     !body?.proposalDate ||
     !body?.serviceCode ||
-    body?.seqNo === undefined ||
     body?.contractValue === undefined ||
     !body?.paymentStatus ||
     !body?.status
@@ -48,43 +48,53 @@ export async function POST(request: Request) {
   }
 
   const now = new Date();
+  const proposalDate = new Date(body.proposalDate);
+  if (!Number.isFinite(proposalDate.getTime()) || !['A', 'B'].includes(body.serviceCode)) {
+    return NextResponse.json({ error: "Tanggal proposal atau service tidak valid" }, { status: 400 });
+  }
   const db = getDb();
-  const [settingsRow] = await db
-    .select({ numberingPrefix: settings.numberingPrefix })
-    .from(settings)
-    .limit(1);
-  const [{ maxEngagement }] = await db
-    .select({ maxEngagement: sql<number>`coalesce(max(${contracts.engagementNo}), 0)` })
-    .from(contracts)
-    .where(and(eq(contracts.clientId, body.clientId), eq(contracts.serviceCode, body.serviceCode)));
-  const engagementNo = Number(maxEngagement ?? 0) + 1;
-  const proposalNumber = generateProposalNumber({
-    seqNo: Number(body.seqNo),
-    serviceCode: body.serviceCode,
-    engagementNo,
-    proposalDate: new Date(body.proposalDate),
-    numberingPrefix: settingsRow?.numberingPrefix,
-  });
-
-  const [created] = await db
-    .insert(contracts)
-    .values({
-      id: crypto.randomUUID(),
-      proposalDate: new Date(body.proposalDate),
-      clientId: body.clientId,
+  const created = await db.transaction(async (tx) => {
+    const seqNo = await allocateProposalSequence(tx, proposalDate);
+    // Serialize engagements across years as well for the same client.
+    await tx.select({ id: clients.id }).from(clients).where(eq(clients.id, body.clientId)).for("update");
+    const [settingsRow] = await tx
+      .select({ numberingPrefix: settings.numberingPrefix })
+      .from(settings)
+      .limit(1);
+    const [{ maxEngagement }] = await tx
+      .select({ maxEngagement: sql<number>`coalesce(max(${contracts.engagementNo}), 0)` })
+      .from(contracts)
+      .where(and(eq(contracts.clientId, body.clientId), eq(contracts.serviceCode, body.serviceCode)));
+    const engagementNo = Number(maxEngagement ?? 0) + 1;
+    const proposalNumber = generateProposalNumber({
+      seqNo,
       serviceCode: body.serviceCode,
       engagementNo,
-      seqNo: Number(body.seqNo),
-      proposalNumber,
-      contractTitle: body.contractTitle ?? null,
-      contractValue: body.contractValue.toString(),
-      paymentStatus: body.paymentStatus,
-      status: body.status,
-      notes: body.notes ?? null,
-      createdAt: now,
-      updatedAt: now,
-    })
-    .returning();
+      proposalDate,
+      numberingPrefix: settingsRow?.numberingPrefix,
+    });
+
+    const [row] = await tx
+      .insert(contracts)
+      .values({
+        id: crypto.randomUUID(),
+        proposalDate,
+        clientId: body.clientId,
+        serviceCode: body.serviceCode,
+        engagementNo,
+        seqNo,
+        proposalNumber,
+        contractTitle: body.contractTitle ?? null,
+        contractValue: body.contractValue.toString(),
+        paymentStatus: body.paymentStatus,
+        status: body.status,
+        notes: body.notes ?? null,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+    return row;
+  });
 
   await recordAuditLog({
     module: "CONTRACT",

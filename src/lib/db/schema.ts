@@ -329,6 +329,12 @@ export type OpeClientSnapshot = {
   npwp2: string | null;
 };
 
+export const proposalNumberCounters = pgTable("proposal_number_counters", {
+  year: integer("year").primaryKey(),
+  lastSeq: integer("last_seq").notNull().default(0),
+  updatedAt: timestamp("updated_at", { mode: "date" }).notNull().defaultNow(),
+});
+
 export const documentNumberCounters = pgTable("document_number_counters", {
   year: integer("year").primaryKey(),
   lastSeq: integer("last_seq").notNull().default(0),
