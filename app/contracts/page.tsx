@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { AdminLayout } from '@/components/layout/AdminLayout';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -59,7 +59,7 @@ import {
   Filter,
 } from 'lucide-react';
 import { fetchClients } from '@/lib/api/clients';
-import { createContract, fetchContracts, updateContract } from '@/lib/api/contracts';
+import { createContract, fetchContracts, fetchProposalNumberOptions, updateContract, type ProposalNumberOptions } from '@/lib/api/contracts';
 import type { Client, Contract, ServiceCode, PaymentStatus, ContractStatus } from '@/types';
 import { formatCurrency, formatDate, generateProposalNumber } from '@/lib/numbering';
 import { useToast } from '@/hooks/use-toast';
@@ -81,6 +81,15 @@ export default function Contracts() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState(20);
+  const [numberOptions, setNumberOptions] = useState<ProposalNumberOptions | null>(null);
+  const [numberOptionsDate, setNumberOptionsDate] = useState('');
+  const [selectedSeqNo, setSelectedSeqNo] = useState<number | null>(null);
+  const [numberOptionsLoading, setNumberOptionsLoading] = useState(false);
+  const [numberOptionsError, setNumberOptionsError] = useState('');
+  const [numberNotice, setNumberNotice] = useState('');
+  const [numberRefresh, setNumberRefresh] = useState(0);
+  const numberRequest = useRef(0);
+  const submitLock = useRef(false);
 
   const searchQuery = searchParams.get('q') ?? '';
   const filterStatus = (searchParams.get('status') ?? 'ALL') as PaymentStatus | 'ALL';
@@ -95,6 +104,49 @@ export default function Contracts() {
     contractValue: '',
     notes: '',
   });
+
+  const proposalDateKey = formData.proposalDate.toISOString();
+  const proposalYear = Number(new Intl.DateTimeFormat('en', { timeZone: 'Asia/Jakarta', year: 'numeric' }).format(formData.proposalDate));
+  const loadNumberOptions = useCallback(async (dateKey: string, afterSeqNo?: number, previousNextSeqNo?: number | null) => {
+    const requestId = ++numberRequest.current;
+    setNumberOptionsLoading(true);
+    setNumberOptionsError('');
+    if (afterSeqNo === undefined) {
+      setNumberOptions(null);
+      setNumberOptionsDate('');
+      setSelectedSeqNo(null);
+    }
+    try {
+      const result = await fetchProposalNumberOptions(new Date(dateKey), { afterSeqNo, limit: 100 });
+      if (requestId !== numberRequest.current) return;
+      setNumberOptions((previous) => {
+        if (afterSeqNo === undefined || !previous) return result;
+        // NEXT appears on every page; retain it only once and use the latest value.
+        const items = new Map(previous.items.filter((item) => item.kind === 'GAP').map((item) => [item.seqNo, item]));
+        for (const item of result.items) items.set(item.seqNo, item);
+        return { ...result, items: [...items.values()].sort((a, b) => a.seqNo - b.seqNo) };
+      });
+      setNumberOptionsDate(dateKey);
+      if (afterSeqNo === undefined) setSelectedSeqNo(result.nextSeqNo);
+      else if (previousNextSeqNo !== result.nextSeqNo) {
+        setSelectedSeqNo((current) => current === previousNextSeqNo ? result.nextSeqNo : current);
+        setNumberNotice('Daftar nomor diperbarui. Nomor berikutnya telah berubah; periksa kembali pilihan sebelum menyimpan.');
+      }
+    } catch {
+      if (requestId === numberRequest.current) setNumberOptionsError('Gagal memuat pilihan nomor. Coba lagi sebelum menyimpan.');
+    } finally {
+      if (requestId === numberRequest.current) setNumberOptionsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isDialogOpen && !editingContract) void loadNumberOptions(proposalDateKey);
+    return () => { numberRequest.current += 1; };
+  }, [isDialogOpen, editingContract, proposalDateKey, numberRefresh, loadNumberOptions]);
+
+  const numberSelectionReady = !numberOptionsLoading && !numberOptionsError &&
+    numberOptionsDate === proposalDateKey && numberOptions?.year === proposalYear &&
+    selectedSeqNo !== null && numberOptions.items.some((item) => item.seqNo === selectedSeqNo);
 
   const filteredContracts = contracts
     .filter((contract) => {
@@ -158,6 +210,12 @@ export default function Contracts() {
   const visibleContracts = filteredContracts.slice(0, visibleCount);
 
   const resetForm = () => {
+    numberRequest.current += 1;
+    setNumberOptions(null);
+    setNumberOptionsDate('');
+    setSelectedSeqNo(null);
+    setNumberOptionsError('');
+    setNumberNotice('');
     setFormData({
       clientId: '',
       proposalDate: new Date(),
@@ -170,6 +228,7 @@ export default function Contracts() {
   };
 
   const handleOpenDialog = (contract?: Contract) => {
+    setClientPickerOpen(false);
     if (contract) {
       setActionLoadingId(contract.id);
       setEditingContract(contract);
@@ -189,18 +248,11 @@ export default function Contracts() {
   };
 
   const handleDialogOpenChange = (open: boolean) => {
+    if (isSubmitting) return;
     setIsDialogOpen(open);
     if (!open) {
       setActionLoadingId(null);
     }
-  };
-
-  const getNextSeqNo = (date: Date) => {
-    const year = Number(new Intl.DateTimeFormat('en', { timeZone: 'Asia/Jakarta', year: 'numeric' }).format(date));
-    const existingInYear = contracts.filter((c) => {
-      return Number(c.proposalNumber.split('/').at(-1)) === year;
-    });
-    return Math.max(0, ...existingInYear.map((c) => Number(/^P\.(\d+)/.exec(c.proposalNumber)?.[1] ?? c.seqNo))) + 1;
   };
 
   const getPreviewEngagementNo = (clientId: string, serviceCode: ServiceCode) => {
@@ -214,9 +266,9 @@ export default function Contracts() {
 
   const previewProposalNumber = editingContract
     ? editingContract.proposalNumber
-    : formData.clientId
+    : formData.clientId && numberOptionsDate === proposalDateKey && selectedSeqNo !== null
       ? generateProposalNumber({
-          seqNo: getNextSeqNo(formData.proposalDate),
+          seqNo: selectedSeqNo,
           serviceCode: formData.serviceCode,
           engagementNo: getPreviewEngagementNo(formData.clientId, formData.serviceCode),
           proposalDate: formData.proposalDate,
@@ -225,6 +277,8 @@ export default function Contracts() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLock.current || (!editingContract && !numberSelectionReady)) return;
+    submitLock.current = true;
     setIsSubmitting(true);
 
     try {
@@ -274,6 +328,7 @@ export default function Contracts() {
 
         const created = await createContract({
           proposalDate: formData.proposalDate,
+          selectedSeqNo: selectedSeqNo!,
           clientId: formData.clientId,
           serviceCode: formData.serviceCode,
           contractTitle: formData.contractTitle,
@@ -289,15 +344,28 @@ export default function Contracts() {
         });
       }
 
-      handleDialogOpenChange(false);
+      setIsDialogOpen(false);
+      setActionLoadingId(null);
       resetForm();
     } catch (error) {
+      // requestJson currently exposes API error JSON through Error.message.
+      let apiCode: string | undefined;
+      try { apiCode = JSON.parse(error instanceof Error ? error.message : '').code; } catch { /* Non-JSON network error. */ }
+      if (!editingContract && apiCode === 'PROPOSAL_SEQUENCE_CONFLICT') {
+        setNumberNotice('Nomor pilihan sudah dipakai pengguna lain. Pilihan dimuat ulang dan kembali ke nomor berikutnya; periksa nomor lalu simpan kembali. Isian lain tetap tersimpan.');
+        setSelectedSeqNo(null);
+        setNumberOptionsDate('');
+        setNumberRefresh((value) => value + 1);
+      }
       toast({
         title: 'Error',
-        description: editingContract ? 'Gagal update contract' : 'Gagal membuat contract',
+        description: apiCode === 'PROPOSAL_SEQUENCE_CONFLICT'
+          ? 'Nomor sudah terpakai. Periksa pilihan nomor terbaru sebelum menyimpan kembali.'
+          : editingContract ? 'Gagal update contract' : 'Gagal membuat contract',
         variant: 'destructive',
       });
     } finally {
+      submitLock.current = false;
       setIsSubmitting(false);
     }
   };
@@ -733,17 +801,17 @@ export default function Contracts() {
               <DialogDescription>
                 {editingContract
                   ? 'Update informasi contract'
-                  : 'Buat proposal/contract baru. Nomor akan di-generate otomatis.'}
+                  : 'Buat proposal/contract baru. Pilih nomor berikutnya atau nomor kosong yang tersedia.'}
               </DialogDescription>
             </DialogHeader>
-            <div className="grid gap-4 py-4">
+            <fieldset disabled={isSubmitting} className="grid min-w-0 gap-4 py-4">
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="client">Client *</Label>
                   <Popover open={clientPickerOpen} onOpenChange={setClientPickerOpen} modal>
                     <PopoverTrigger asChild>
                       <Button type="button" id="client" variant="outline" role="combobox" aria-expanded={clientPickerOpen} aria-required="true"
-                        disabled={!!editingContract && editingContract.status !== 'VOID'}
+                        disabled={isSubmitting || (!!editingContract && editingContract.status !== 'VOID')}
                         className="h-auto min-h-10 w-full justify-between whitespace-normal text-left font-normal">
                         <span className="min-w-0 break-words">{clients.find((client) => client.id === formData.clientId)?.name || 'Pilih Client'}</span>
                         <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
@@ -780,12 +848,13 @@ export default function Contracts() {
                   <Popover>
                     <PopoverTrigger asChild>
                       <Button
+                        type="button"
                         variant="outline"
                         className={cn(
                           'w-full justify-start text-left font-normal',
                           !formData.proposalDate && 'text-muted-foreground'
                         )}
-                        disabled={!!editingContract}
+                        disabled={isSubmitting || !!editingContract}
                       >
                         <CalendarIcon className="mr-2 h-4 w-4" />
                         {formData.proposalDate
@@ -798,8 +867,9 @@ export default function Contracts() {
                         mode="single"
                         selected={formData.proposalDate}
                         onSelect={(date) =>
-                          date && setFormData({ ...formData, proposalDate: date })
+                          date && !isSubmitting && setFormData({ ...formData, proposalDate: date })
                         }
+                        disabled={isSubmitting}
                         initialFocus
                         className="pointer-events-auto"
                       />
@@ -815,7 +885,7 @@ export default function Contracts() {
                     onValueChange={(value) =>
                       setFormData({ ...formData, serviceCode: value as ServiceCode })
                     }
-                    disabled={!!editingContract}
+                    disabled={isSubmitting || !!editingContract}
                   >
                     <SelectTrigger>
                       <SelectValue />
@@ -840,14 +910,61 @@ export default function Contracts() {
                   />
                 </div>
               </div>
+              {!editingContract && (
+                <div className="space-y-2" aria-busy={numberOptionsLoading}>
+                  <Label htmlFor="proposal-sequence">Nomor Proposal *</Label>
+                  <Select
+                    value={numberOptionsDate === proposalDateKey && selectedSeqNo !== null ? String(selectedSeqNo) : ''}
+                    onValueChange={(value) => {
+                      // The native select bridge can emit an empty value while async options mount.
+                      const seqNo = Number(value);
+                      if (value && numberOptions?.items.some((item) => item.seqNo === seqNo)) setSelectedSeqNo(seqNo);
+                    }}
+                    disabled={isSubmitting || numberOptionsLoading || !!numberOptionsError || numberOptionsDate !== proposalDateKey || !numberOptions?.items.length}
+                  >
+                    <SelectTrigger id="proposal-sequence" aria-required="true" aria-describedby="proposal-number-help proposal-number-status">
+                      <SelectValue placeholder={numberOptionsLoading || numberOptionsDate !== proposalDateKey ? 'Memuat pilihan nomor...' : 'Pilih nomor proposal'} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {numberOptions?.items.map((item) => (
+                        <SelectItem key={item.seqNo} value={String(item.seqNo)}>
+                          P.{String(item.seqNo).padStart(3, '0')} — {item.kind === 'NEXT' ? 'Nomor berikutnya' : 'Nomor kosong'}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p id="proposal-number-help" className="text-xs text-muted-foreground">
+                    Pilihan tahun {proposalYear} (WIB). Default nomor berikutnya; nomor kosong dapat dipilih ulang. Nomor belum dicadangkan sampai berhasil disimpan.
+                  </p>
+                  <div id="proposal-number-status" className="space-y-2 text-sm">
+                    {numberOptionsLoading && <p role="status" className="text-muted-foreground">Memuat pilihan nomor...</p>}
+                    {numberOptionsError && (
+                      <div role="alert" className="space-y-2">
+                        <p className="text-destructive">{numberOptionsError}</p>
+                        <Button type="button" variant="outline" size="sm" disabled={isSubmitting || numberOptionsLoading} onClick={() => setNumberRefresh((value) => value + 1)}>Coba lagi</Button>
+                      </div>
+                    )}
+                    {numberNotice && <p role="alert" className="text-amber-700 dark:text-amber-400">{numberNotice}</p>}
+                    {!numberOptionsLoading && !numberOptionsError && numberOptionsDate === proposalDateKey && numberOptions?.items.length === 0 && (
+                      <p role="status" className="text-destructive">Tidak ada nomor tersedia untuk tahun ini.</p>
+                    )}
+                  </div>
+                  {numberOptionsDate === proposalDateKey && numberOptions?.hasMore && numberOptions.nextAfterSeqNo !== null && !numberOptionsError && (
+                    <Button type="button" variant="outline" size="sm" disabled={isSubmitting || numberOptionsLoading}
+                      onClick={() => void loadNumberOptions(proposalDateKey, numberOptions.nextAfterSeqNo!, numberOptions.nextSeqNo)}>
+                      {numberOptionsLoading ? 'Memuat...' : 'Muat nomor kosong lainnya'}
+                    </Button>
+                  )}
+                </div>
+              )}
               <div className="space-y-1">
                 <Label>Preview Nomor Kontrak</Label>
-                {!editingContract && <p className="text-xs text-muted-foreground">Perkiraan saja. Nomor final dialokasikan saat disimpan agar tidak bentrok.</p>}
+                {!editingContract && <p className="text-xs text-muted-foreground">Preview mengikuti nomor pilihan. Server memvalidasi ketersediaannya saat disimpan.</p>}
                 <p className="text-sm text-muted-foreground">
-                  {previewProposalNumber || 'Pilih client untuk melihat preview'}
+                  {previewProposalNumber || 'Pilih client dan nomor proposal untuk melihat preview'}
                 </p>
                 <p className="text-xs text-muted-foreground">
-                  Nomor final ditentukan oleh server saat simpan.
+                  {editingContract ? 'Nomor kontrak existing tidak berubah.' : 'Engagement dan nomor lengkap final ditentukan server saat simpan.'}
                 </p>
               </div>
               <div className="space-y-2">
@@ -871,7 +988,7 @@ export default function Contracts() {
                   rows={3}
                 />
               </div>
-            </div>
+            </fieldset>
             <DialogFooter>
               <Button
                 type="button"
@@ -880,7 +997,7 @@ export default function Contracts() {
               >
                 Batal
               </Button>
-              <Button type="submit" disabled={isSubmitting}>
+              <Button type="submit" disabled={isSubmitting || (!editingContract && !numberSelectionReady)}>
                 {isSubmitting ? (
                   <span className="h-4 w-4 animate-spin rounded-full border-2 border-primary-foreground border-t-transparent" />
                 ) : (
